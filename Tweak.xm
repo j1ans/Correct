@@ -15,11 +15,13 @@
 static CRCatalog *catalog;
 static NSCache *identifiers, *originals, *used;
 static NSHashTable<UIView *> *visible;
-static BOOL waiting, needsPublication;
+static BOOL waiting, needsPublication, preparing;
+static NSUInteger preferenceGeneration;
 static NSDictionary *published, *searchAliases;
 static NSSet *libraryTerms;
 static NSDictionary *headerNames;
 extern "C" void CRInstallHeader(void);
+extern "C" void CRRefreshHeaders(void);
 extern "C" NSString *CRHeaderName(NSString *raw) {
     if (!raw.length) return nil;
     @synchronized (identifiers) {
@@ -33,16 +35,38 @@ static NSMutableDictionary *loading;
 static char preloadedKey;
 static void Refresh(void);
 
+static BOOL Scrolling(void) {
+    for (UIView *view in visible.allObjects) {
+        if (!view.window) continue;
+        for (UIView *v = view.superview; v; v = v.superview) {
+            if (![v isKindOfClass:UIScrollView.class]) continue;
+            UIScrollView *scroll = (UIScrollView *)v;
+            if (scroll.dragging || scroll.decelerating || scroll.tracking) return YES;
+        }
+    }
+    return NO;
+}
+
 static void Publish(void) {
-    if (!needsPublication || !catalog.ready) return;
+    if (preparing || !needsPublication || !catalog.ready) return;
+    if (Scrolling()) { Refresh(); return; }
     needsPublication = NO;
-    NSDictionary *next = [catalog displaySnapshot];
-    NSDictionary *aliases = [catalog searchAliases];
-    NSSet *terms = [catalog originalNames];
-    NSDictionary *index = [catalog searchIndex];
-    NSDictionary *headers = [catalog headerNames];
-    @synchronized (identifiers) { published = next; searchAliases = aliases; libraryTerms = terms; searchIndex = index; headerNames = headers; }
-    __atomic_store_n(&searchEnabled, ![catalog.preferences[@"enabled"] isEqual:@NO], __ATOMIC_RELAXED);
+    preparing = YES;
+    NSUInteger generation = preferenceGeneration;
+    [catalog buildDisplayWithCompletion:^(NSDictionary *names, NSDictionary *headers,
+                                          NSDictionary *aliases, NSSet *terms, NSDictionary *index) {
+        preparing = NO;
+        if (generation != preferenceGeneration) { Publish(); return; }
+        @synchronized (identifiers) {
+            published = names;
+            searchAliases = aliases;
+            libraryTerms = terms;
+            searchIndex = index;
+            headerNames = headers;
+        }
+        __atomic_store_n(&searchEnabled, ![catalog.preferences[@"enabled"] isEqual:@NO], __ATOMIC_RELAXED);
+        Refresh();
+    }];
 }
 
 static NSDictionary *Current(NSString *identifier) {
@@ -60,7 +84,7 @@ static void Warm(NSString *identifier, NSString *kind) {
 static void ContinueLoading(void) {
     needsPublication = YES;
     for (NSString *key in loading.allKeys) Warm(key, loading[key]);
-    if (!published) { Publish(); Refresh(); }
+    if (!published) Publish(); else Refresh();
 }
 static char rowKey, modelKey;
 static NSString *const domain = @"cn.xpwn.correct";
@@ -304,6 +328,13 @@ static NSString *StoreName(id model, NSString *original, BOOL artist) {
     NSString *key = [value isKindOfClass:NSNumber.class] ? [value stringValue] : String(value);
     if (!key.length) return original;
     NSDictionary *names = Current(key);
+    if (!names && ![used objectForKey:key]) {
+        NSString *kind = artist ? @"artist" : String(Property(model,@"itemKind")).lowercaseString;
+        if ([@[@"artist",@"song",@"album"] containsObject:kind]) {
+            [used setObject:@YES forKey:key];
+            dispatch_async(dispatch_get_main_queue(), ^{ Warm(key,kind); });
+        }
+    }
     NSString *field = artist ? @"artist" : names[@"kind"];
     NSString *replacement = field ? names[field] : nil;
     if (artist && [original containsString:@" & "] && ![replacement containsString:@" & "]) return original;
@@ -405,7 +436,14 @@ static void Apply(UIView *cell) {
     for (NSString *k in current) {
         if (![raw[k] length] || ![mapped[k] length]) continue;
         // Artist-page cells also use this field for an album and release year.
-        if ([k isEqual:@"artist"] && [raw[k] containsString:@" · "]) continue;
+        if ([k isEqual:@"artist"] && [raw[k] containsString:@" · "]) {
+            NSRange split = [raw[k] rangeOfString:@" · " options:NSBackwardsSearch];
+            NSString *credit = [raw[k] substringToIndex:split.location];
+            NSString *name = CRHeaderName(credit);
+            if ([credit containsString:@" & "] && [mapped[k] containsString:@" & "]) name = mapped[k];
+            if (name.length) next[k] = [name stringByAppendingString:[raw[k] substringFromIndex:split.location]];
+            continue;
+        }
         // Retain joint credits when the catalog supplies only a single artist.
         if ([k isEqual:@"artist"] && [raw[k] containsString:@" & "] && ![mapped[k] containsString:@" & "]) continue;
         next[k] = mapped[k];
@@ -445,6 +483,9 @@ static void Refresh(void) {
     waiting = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         waiting = NO;
+        if (Scrolling()) { Refresh(); return; }
+        Publish();
+        CRRefreshHeaders();
         for (UIView *v in visible.allObjects) Apply(v);
     });
 }
@@ -571,6 +612,7 @@ static NSString *LibraryTerm(NSString *text) {
         int token;
         notify_register_dispatch("cn.xpwn.correct.changed", &token, dispatch_get_main_queue(), ^(int unused) {
             CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
+            preferenceGeneration++;
             catalog.preferences = Preferences();
             needsPublication = YES;
             Publish();

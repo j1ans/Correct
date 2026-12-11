@@ -14,6 +14,8 @@ typedef void (^CRLookup)(NSString *region, NSArray<NSString *> *ids, CRReply rep
 - (void)recordUse:(NSString *)identifier;
 - (void)flush;
 - (NSDictionary *)displaySnapshot;
+- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *names, NSDictionary *headers,
+    NSDictionary *aliases, NSSet *terms, NSDictionary *index))completion;
 - (NSDictionary *)searchAliases;
 - (NSSet *)originalNames;
 - (NSDictionary *)searchIndex;

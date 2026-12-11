@@ -34,7 +34,7 @@
     return self.order.count;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"拖动右侧手柄，从上往下查找。遇到「保留原名」就停止，灰色地区不会查询。修改后重新进入音乐页面即可使用新顺序。";
+    return @"拖动右侧手柄，从上往下查找。遇到「保留原名」就停止，灰色地区不会查询。返回音乐后会自动更新。";
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"source"];

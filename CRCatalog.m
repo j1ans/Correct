@@ -527,9 +527,32 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
     return aliases;
 }
 
+// Snapshot dictionaries are replaced, never edited in place. Fold the search
+// index and resolve changed records off the UI thread. Callers serialize builds.
+- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *, NSDictionary *, NSDictionary *, NSSet *, NSDictionary *))completion {
+    CRCatalog *worker = [[CRCatalog alloc] initWithCacheURL:nil lookup:nil];
+    worker->_records = [_records mutableCopy];
+    worker->_preferences = _preferences;
+    worker->_snapshot = [_snapshot mutableCopy];
+    worker->_search = [_search mutableCopy];
+    worker->_modified = [_modified mutableCopy];
+    [_modified removeAllObjects];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *names = [worker displaySnapshot];
+        NSDictionary *headers = [worker headerNames];
+        NSDictionary *aliases = [worker searchAliases];
+        NSSet *terms = [worker originalNames];
+        NSDictionary *index = [worker searchIndex];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_snapshot = worker->_snapshot;
+            self->_search = worker->_search;
+            completion(names,headers,aliases,terms,index);
+        });
+    });
+}
+
 - (NSDictionary *)displaySnapshot {
-    // Only publish between screens. An in-flight response must not change
-    // a title in the middle of scrolling or when a cell is reused.
+    // Resolve against one consistent set of records and preferences.
     _cacheOnly = YES;
     for (NSString *key in _modified) {
         NSDictionary *record = _records[key];

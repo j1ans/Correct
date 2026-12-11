@@ -8,7 +8,7 @@ Correct 只改变音乐 App 中的显示和本地搜索，不会修改 Apple ID 
 
 1. 在 Sileo 中添加 [rick’s repo](https://repo.xpwn.cn/)。
 2. 搜索并安装 **Correct**。使用与越狱环境匹配的 rootful、rootless 或 RootHide 版本。
-3. 打开「设置 → Correct」，选择需要校正的项目，再重新打开音乐 App。
+3. 打开「设置 → Correct」，选择需要校正的项目。返回音乐后，当前页面会自动更新。
 
 需要 iOS 16.0 或更高版本、PreferenceLoader 和兼容的插件加载环境。已在 iPhone 15 Pro、iOS 17.3.1 的 rootless 环境测试。其他系统版本的 Music 内部接口可能不同。
 
@@ -30,7 +30,7 @@ Correct 只改变音乐 App 中的显示和本地搜索，不会修改 Apple ID 
 ## 歌单与搜索
 
 - 打开歌单时分批预载，按 Apple Music 目录编号去重。同一歌手、专辑的查询结果可跨歌曲复用。
-- 正在浏览的页面使用已确定的名称，后台查询不会逐条改写屏幕。首次缺少缓存时保留原名，重新进入页面后显示新结果。
+- 缓存命中时直接显示校正名称。首次加载时先显示原名，查到结果后在当前页面更新。滚动时等手势和惯性滚动停止再刷新。
 - 资料库搜索支持简繁转换和已缓存的完整别名。播放列表还会在当前列表的曲目里匹配地区名称。例如输入「邓」可以找到艺人名为「鄧麗欣」的歌。在线曲库搜索仍由 Apple Music 处理。
 - 每次复用都会更新本地记录的最后使用时间。连续 14 天没有使用的记录才会清理。某地区没有结果时会短暂缓存，网络错误会稍后重试。
 
@@ -48,6 +48,8 @@ Correct 利用 Music 已经读取的歌词语言、目录曲风和文字特征�
 xcrun clang -fobjc-arc -fblocks -Wall -Werror -framework Foundation \
   CRCatalog.m Tests/CorrectTests.m -o /tmp/correct-tests
 /tmp/correct-tests
+xcrun swiftc -O CRHeader.swift Tests/HeaderTests.swift -o /tmp/header-tests
+/tmp/header-tests
 make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
 ```
 

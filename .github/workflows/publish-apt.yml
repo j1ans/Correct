@@ -46,6 +46,8 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -Wall -Werror -framework Foundation \
             CRCatalog.m Tests/CorrectTests.m -o "$RUNNER_TEMP/correct-tests"
           "$RUNNER_TEMP/correct-tests"
+          xcrun swiftc -O CRHeader.swift Tests/HeaderTests.swift -o "$RUNNER_TEMP/header-tests"
+          "$RUNNER_TEMP/header-tests"
 
       - name: Build all Debian packages
         run: |
@@ -75,6 +77,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: correct-debs

@@ -85,6 +85,41 @@ static void TestRequests(NSURL *url) {
     NSLog(@"5 songs, %lu batches, no extra requests on repeated reads",(unsigned long)count);
 }
 
+// Simulate one page that stays open while a batch completes. Capture a
+// preference change during an in-flight build and verify the next display.
+static void TestLiveUpdates(void) {
+    __block CRReply response = nil;
+    CRCatalog *store = [[CRCatalog alloc] initWithCacheURL:nil lookup:^(NSString *region, NSArray *ids, CRReply reply) {
+        NSCAssert([region isEqual:@"jp"] && [ids isEqual:@[@"7"]],@"unexpected initial request");
+        response = [reply copy];
+    }];
+    NSCAssert(![store namesForID:@"7" kind:@"song"],@"cold request should keep original text");
+    Until(^BOOL{ return response != nil; });
+    __block BOOL applied = NO;
+    __weak CRCatalog *weakStore = store;
+    store.didChange = ^{
+        CRCatalog *current = weakStore;
+        [current buildDisplayWithCompletion:^(NSDictionary *names, NSDictionary *headers, NSDictionary *aliases,
+                                              NSSet *terms, NSDictionary *index) {
+            NSCAssert(NSThread.isMainThread,@"visible names must be delivered on the main thread");
+            NSCAssert([names[@"7"][@"song"] isEqual:@"ひかり"] &&
+                      [headers[@"歌手"] isEqual:@"歌手"] && [index[@"7"] containsString:@"歌手"],
+                      @"live display, header and search must agree");
+            [current buildDisplayWithCompletion:^(NSDictionary *next, NSDictionary *updatedHeaders,
+                                                   NSDictionary *otherAliases, NSSet *otherTerms, NSDictionary *otherIndex) {
+                NSCAssert([next[@"7"][@"song"] isEqual:@"ひかり"] && !next[@"7"][@"artist"] &&
+                          !updatedHeaders[@"歌手"],@"new preferences lost during background build");
+                applied = YES;
+            }];
+        }];
+        current.preferences = @{@"artist":@NO};
+    };
+    response(@[Song(7,207,@"ひかり",@"歌手",@"J-Pop")]);
+    response = nil;
+    Until(^BOOL{ return applied; });
+    NSCAssert(store.requestCount == 1,@"refresh sent additional requests");
+}
+
 static void TestExpiry(NSURL *url) {
     NSMutableDictionary *file=[[NSDictionary dictionaryWithContentsOfURL:url] mutableCopy];
     double now=NSDate.date.timeIntervalSince1970;
@@ -111,6 +146,7 @@ int main(void) {
         NSURL *folder=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
         NSURL *url=[folder URLByAppendingPathComponent:@"test.plist"];
         TestSearch();
+        TestLiveUpdates();
         TestRequests(url);
         TestExpiry(url);
         [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
