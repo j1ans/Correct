@@ -1,0 +1,18 @@
+TARGET = iphone:clang:16.5:16.0
+ARCHS = arm64 arm64e
+THEOS_PACKAGE_SCHEME ?= rootless
+INSTALL_TARGET_PROCESSES = Music Preferences
+
+include $(THEOS)/makefiles/common.mk
+TWEAK_NAME = Correct
+Correct_FILES = Tweak.xm CRCatalog.m CRHeader.m CRHeader.swift
+Correct_CFLAGS = -fobjc-arc
+Correct_FRAMEWORKS = UIKit Foundation MediaPlayer
+ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
+Correct_CFLAGS += -DCR_ROOTLESS=1
+else ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
+Correct_CFLAGS += -DCR_ROOTHIDE=1
+endif
+include $(THEOS_MAKE_PATH)/tweak.mk
+SUBPROJECTS += CorrectPrefs
+include $(THEOS_MAKE_PATH)/aggregate.mk

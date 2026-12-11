@@ -1,0 +1,119 @@
+#import "../CRCatalog.h"
+#import "../CRRegions.h"
+#import "../CRSearch.h"
+
+static void Spin(double seconds) {
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+}
+static void Until(BOOL (^done)(void)) {
+    for (int i=0;i<150 && !done();i++) Spin(0.02);
+    NSCAssert(done(),@"timed out");
+}
+static NSDictionary *Song(int sid, int artist, NSString *name, NSString *person, NSString *genre) {
+    return @{@"kind":@"song", @"trackId":@(sid), @"artistId":@(artist), @"collectionId":@(sid+1000),
+        @"trackName":name, @"artistName":person, @"collectionName":@"Example Edition",
+        @"primaryGenreName":genre, @"trackNumber":@3, @"discNumber":@1,
+        @"trackTimeMillis":@236033,@"releaseDate":@"2013-01-01"};
+}
+static void TestSearch(void) {
+    NSSet *terms=[NSSet setWithObjects:@"鄧麗欣",@"電燈膽",@"台北",@"東京事変",nil];
+    NSCAssert([CRLibraryTerm(@"邓",@{},terms) isEqual:@"鄧"],@"one character");
+    NSCAssert([CRFold(@"电灯胆") isEqual:CRFold(@"電燈膽")],@"simplified");
+    NSCAssert([CRLibraryTerm(@"台北",@{},terms) isEqual:@"台北"],@"literal");
+    NSCAssert([CRLibraryTerm(@"Tokyo Incidents",@{@"tokyo incidents":@[@"東京事変"]},terms) isEqual:@"東京事変"],@"alias");
+    NSArray *ko=CROrder(@"ko",nil);
+    NSCAssert([ko[0] isEqual:@"cn"] && [ko[1] isEqual:@"kr"],@"Korean priority");
+    NSArray *yue=CROrder(@"yue",nil);
+    NSCAssert([yue[0] isEqual:@"hk"] && [yue[1] isEqual:@"cn"] && [yue[2] isEqual:@"tw"],@"HK priority");
+    NSArray *sorted=CROrder(@"yue",@[@"tw",@"tw",@"original",@"unused"]);
+    NSCAssert(sorted.count==7 && [sorted[1] isEqual:@"original"],@"unique preference order");
+}
+
+static void TestRequests(NSURL *url) {
+    __block NSMutableDictionary *calls=[NSMutableDictionary new];
+    CRLookup lookup=^(NSString *region, NSArray *ids, CRReply reply) {
+        calls[region]=@([calls[region] integerValue]+1);
+        NSCAssert([NSSet setWithArray:ids].count==ids.count && ids.count<=35,@"duplicate/oversized batch");
+        NSMutableArray *rows=[NSMutableArray new];
+        for(NSString *key in ids) {
+            int n=key.intValue;
+            if ([region isEqual:@"jp"]) {
+                if (n==1) [rows addObject:Song(1,201,@"朝の光",@"日本の歌手",@"J-Pop")];
+                if (n==2) [rows addObject:Song(2,202,@"電燈膽",@"鄧麗欣",@"広東ポップ")];
+                if (n==3) [rows addObject:Song(3,203,@"歌",@"歌手",@"K-Pop")];
+                if (n==4 || n==5) [rows addObject:Song(n,204,@"ヤング",@"ラナ",@"ポップ")];
+            }
+            if ([region isEqual:@"hk"] && n==2) [rows addObject:Song(2,202,@"電燈膽",@"鄧麗欣",@"Cantopop")];
+            if ([region isEqual:@"cn"] && n==2) [rows addObject:Song(2,202,@"电灯胆",@"邓丽欣",@"粤语流行")];
+            if ([region isEqual:@"kr"] && n==3) [rows addObject:Song(3,203,@"노래",@"가수",@"K-Pop")];
+            if ([region isEqual:@"discography"] && n==204)
+                [rows addObject:Song(14,204,@"Young and Beautiful",@"Lana Del Rey",@"Pop")];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ reply(rows); });
+    };
+    CRCatalog *store = [[CRCatalog alloc] initWithCacheURL:url lookup:lookup];
+    Until(^BOOL{ return store.ready; });
+    void (^request)(void)=^{
+        for (int i=1;i<=5;i++) [store namesForID:@(i).stringValue kind:@"song"];
+    };
+    for(int i=0;i<60;i++) request();
+    Spin(0.2);
+    request();
+    Until(^BOOL{
+        request();
+        return [[store namesForID:@"4" kind:@"song"][@"song"] isEqual:@"Young and Beautiful"] &&
+               [[store namesForID:@"3" kind:@"song"][@"song"] isEqual:@"노래"];
+    });
+    NSCAssert([calls[@"jp"] intValue]==1 && [calls[@"discography"] intValue]==1,@"failed to coalesce artist or region");
+    NSCAssert([[store namesForID:@"2" kind:@"song"][@"song"] isEqual:@"電燈膽"],@"HK default");
+    NSCAssert([[store namesForID:@"202" kind:@"artist"][@"artist"] isEqual:@"鄧麗欣"],@"artist reuse");
+    NSCAssert([[store namesForID:@"1002" kind:@"album"][@"album"] isEqual:@"Example Edition"],@"album reuse");
+    NSDictionary *stable=[store displaySnapshot];
+    store.preferences=@{@"yue":@[@"cn",@"hk",@"original"], @"artist":@NO};
+    Until(^BOOL{ return [[store namesForID:@"2" kind:@"song"][@"song"] isEqual:@"电灯胆"]; });
+    NSCAssert([stable[@"2"][@"song"] isEqual:@"電燈膽"] && ![store displaySnapshot][@"2"][@"artist"],@"snapshot or field switch");
+    store.preferences=@{@"enabled":@NO};
+    NSCAssert(![store displaySnapshot].count,@"disabled");
+    store.preferences=@{};
+    request();
+    NSUInteger count=store.requestCount;
+    for(int i=0;i<10;i++) request();
+    Spin(0.35);
+    NSCAssert(store.requestCount==count,@"warm scroll fetched again");
+    [store flush];
+    Until(^BOOL{ return [NSDictionary dictionaryWithContentsOfURL:url].count>0; });
+    NSLog(@"5 songs, %lu batches, no extra requests on repeated reads",(unsigned long)count);
+}
+
+static void TestExpiry(NSURL *url) {
+    NSMutableDictionary *file=[[NSDictionary dictionaryWithContentsOfURL:url] mutableCopy];
+    double now=NSDate.date.timeIntervalSince1970;
+    for (NSString *key in @[@"1",@"2",@"202",@"1002"]) {
+        NSMutableDictionary *entry=[file[key] mutableCopy];
+        entry[@"time"]=@(now-([key isEqual:@"1"] ? 15 : 13)*86400);
+        file[key]=entry;
+    }
+    [file writeToURL:url atomically:YES];
+    CRCatalog *store=[[CRCatalog alloc] initWithCacheURL:url lookup:^(NSString *r,NSArray *ids,CRReply reply){
+        NSCAssert(NO,@"relaunch used network");
+    }];
+    Until(^BOOL{ return store.ready; });
+    NSCAssert(![store displaySnapshot][@"1"] && [store displaySnapshot][@"2"],@"14 day idle pruning");
+    [store namesForID:@"2" kind:@"song"];
+    [store flush];
+    Until(^BOOL{return [[NSDictionary dictionaryWithContentsOfURL:url][@"2"][@"time"] doubleValue]>=now;});
+    NSDictionary *newFile=[NSDictionary dictionaryWithContentsOfURL:url];
+    NSCAssert([newFile[@"202"][@"time"] doubleValue]>=now && [newFile[@"1002"][@"time"] doubleValue]>=now,@"missing related touch");
+    Spin(0.25);
+}
+int main(void) {
+    @autoreleasepool {
+        NSURL *folder=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+        NSURL *url=[folder URLByAppendingPathComponent:@"test.plist"];
+        TestSearch();
+        TestRequests(url);
+        TestExpiry(url);
+        [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
+        puts("Correct tests passed.");
+    }
+}
