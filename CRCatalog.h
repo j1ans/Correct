@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 
+FOUNDATION_EXPORT NSString *CRLyricLanguage(NSString *ttml);
+
 typedef void (^CRReply)(NSArray<NSDictionary *> *rows);
 typedef void (^CRLookup)(NSString *region, NSArray<NSString *> *ids, CRReply reply);
 

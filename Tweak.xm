@@ -367,18 +367,6 @@ static NSString *StoreName(id model, NSString *original, BOOL artist) {
 }
 %end
 
-static NSString *Language(NSString *ttml) {
-    if (!ttml.length) return nil;
-    static NSRegularExpression *pattern;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        pattern = [NSRegularExpression regularExpressionWithPattern:
-              @"<tt[[:space:]][^>]*?xml:lang=['\"]([a-zA-Z-]+)['\"]" options:0 error:nil];
-    });
-    NSTextCheckingResult *match = [pattern firstMatchInString:ttml options:0 range:NSMakeRange(0,MIN(ttml.length,2048))];
-    return match ? [ttml substringWithRange:[match rangeAtIndex:1]] : nil;
-}
-
 %hook MPStoreLyricsRequest
 - (id)newOperationWithResponseHandler:(void (^)(id,NSError *))handler {
     if (!handler) return %orig;
@@ -386,9 +374,12 @@ static NSString *Language(NSString *ttml) {
     return %orig(^(id response, NSError *error) {
         if (response && !error) {
             NSString *key = identifier ?: CatalogID(response);
-            NSString *language = Language(String(Property(Property(response,@"lyrics") ?: response,@"TTML")));
-            if (key && language) dispatch_async(dispatch_get_main_queue(), ^{
-                [catalog learnLanguage:language forID:key];
+            NSString *ttml = String(Property(Property(response,@"lyrics") ?: response,@"TTML"));
+            if (key && ttml.length) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+                NSString *language = CRLyricLanguage(ttml);
+                if (language.length) dispatch_async(dispatch_get_main_queue(), ^{
+                    [catalog learnLanguage:language forID:key];
+                });
             });
         }
         handler(response,error);

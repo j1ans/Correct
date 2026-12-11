@@ -62,6 +62,15 @@ jobs:
             package="packages/cn.xpwn.correct_${version}_$arch.deb"
             test "$(dpkg-deb -f "$package" Architecture)" = "$arch"
             test "$(dpkg-deb -f "$package" Version)" = "$version"
+            prefix=""
+            if [ "$arch" = iphoneos-arm64 ]; then prefix=/var/jb; fi
+            stage=$(mktemp -d)
+            dpkg-deb -R "$package" "$stage"
+            test -x "$stage/DEBIAN/postinst"
+            test "$(head -1 "$stage/DEBIAN/postinst")" = "#!$prefix/bin/sh"
+            sh -n "$stage/DEBIAN/postinst"
+            test -f "$stage$prefix/Library/PreferenceLoader/Preferences/Correct.plist"
+            test -x "$stage$prefix/Library/PreferenceBundles/CorrectPrefs.bundle/CorrectPrefs"
           done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

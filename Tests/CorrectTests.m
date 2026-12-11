@@ -15,6 +15,41 @@ static NSDictionary *Song(int sid, int artist, NSString *name, NSString *person,
         @"primaryGenreName":genre, @"trackNumber":@3, @"discNumber":@1,
         @"trackTimeMillis":@236033,@"releaseDate":@"2013-01-01"};
 }
+static void TestLyricLanguage(void) {
+    NSString *japanese = @"<tt xml:lang='en'><body><div>"
+        "<p>あいうえお</p><p><span>かき</span><span>くけこ</span></p><p>さしすせそ</p><p>ABC</p>"
+        "</div></body></tt>";
+    NSCAssert([CRLyricLanguage(japanese) isEqual:@"ja"],@"Japanese lead with English tag");
+    NSString *translated = @"<tt xml:lang='en-US' xmlns:ttm='urn:example'>"
+        "<head><metadata><translation><p>あいうえお</p><p>あいうえお</p><p>あいうえお</p></translation></metadata></head>"
+        "<body><p>A<span ttm:role='x-translation'>あいうえお</span></p>"
+        "<p>B<span ttm:role='x-bg'>かきくけこ</span></p><p>C<span ttm:role='x-roman'>さしすせそ</span></p>"
+        "<p>あいうえお</p></body></tt>";
+    NSCAssert([CRLyricLanguage(translated) isEqual:@"en"],@"ignore translations and isolated Japanese");
+    NSCAssert([CRLyricLanguage(@"<tt xml:lang='zh-Hant'><body/></tt>") isEqual:@"zh"],@"preserve other languages");
+    NSCAssert(!CRLyricLanguage(@"<tt xml:lang='en'><body>"),@"malformed response");
+    CRCatalog *store = [[CRCatalog alloc] initWithCacheURL:nil lookup:^(NSString *region,NSArray *ids,CRReply reply) {
+        if ([region isEqual:@"jp"]) reply(@[Song(11,211,@"空は高く風は歌う",@"春奈るな",@"アニメ"),
+                                             Song(12,212,@"ブルー",@"シンガー",@"アニメ")]);
+        else if ([region isEqual:@"us"]) reply(@[Song(11,211,@"Soraha Takaku Kazeha Utau",@"Luna Haruna",@"Anime"),
+                                                 Song(12,212,@"Blue",@"Singer",@"Anime")]);
+        else NSCAssert(NO,@"unexpected source");
+    }];
+    [store learnLanguage:@"en" forID:@"11"];
+    [store learnLanguage:@"en" forID:@"12"];
+    Until(^BOOL{
+        [store namesForID:@"11" kind:@"song"];
+        return [store namesForID:@"12" kind:@"song"] != nil;
+    });
+    NSDictionary *names = [store displaySnapshot];
+    NSCAssert([names[@"11"][@"song"] isEqual:@"空は高く風は歌う"] &&
+              [names[@"11"][@"artist"] isEqual:@"春奈るな"],@"correct the old en cache");
+    NSCAssert([names[@"12"][@"song"] isEqual:@"Blue"],@"anime genre alone is not enough");
+    store.preferences=@{@"ja":@[@"us",@"original"]};
+    Until(^BOOL{ return [store namesForID:@"11" kind:@"song"] != nil; });
+    NSCAssert([[store displaySnapshot][@"11"][@"song"] isEqual:@"Soraha Takaku Kazeha Utau"],@"respect source order");
+}
+
 static void TestSearch(void) {
     NSSet *terms=[NSSet setWithObjects:@"鄧麗欣",@"電燈膽",@"台北",@"東京事変",nil];
     NSCAssert([CRLibraryTerm(@"邓",@{},terms) isEqual:@"鄧"],@"one character");
@@ -146,6 +181,7 @@ int main(void) {
         NSURL *folder=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
         NSURL *url=[folder URLByAppendingPathComponent:@"test.plist"];
         TestSearch();
+        TestLyricLanguage();
         TestLiveUpdates();
         TestRequests(url);
         TestExpiry(url);

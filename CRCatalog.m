@@ -11,16 +11,83 @@ static BOOL Has(NSString *s, NSString *range) {
 }
 static BOOL Han(NSString *s) { return Has(s, @"[一-鿿]"); }
 
+// Read sung lines only. Translations, phonetic text, backing vocals and
+// metadata may be in a different language from the lead vocal.
+@interface CRLyricReader : NSObject <NSXMLParserDelegate> {
+    NSUInteger _skip, _lines, _japaneseLines, _kana, _lineKana;
+    BOOL _body, _paragraph, _hasText;
+    NSString *_hint;
+}
+- (NSString *)language;
+@end
+
+@implementation CRLyricReader
+- (void)parser:(NSXMLParser *)parser didStartElement:(NSString *)element namespaceURI:(NSString *)uri
+ qualifiedName:(NSString *)qualified attributes:(NSDictionary<NSString *,NSString *> *)attributes {
+    if (_skip) { _skip++; return; }
+    NSString *tag = [element componentsSeparatedByString:@":"].lastObject;
+    if ([tag isEqual:@"tt"]) { _hint = attributes[@"xml:lang"]; return; }
+    if ([tag isEqual:@"body"]) { _body = YES; return; }
+    NSString *role = attributes[@"ttm:role"] ?: attributes[@"role"];
+    if (!_body || [tag isEqual:@"translation"] || [tag isEqual:@"transliteration"] ||
+        (role && [@[@"x-bg",@"x-translation",@"x-roman",@"x-transliteration"] containsObject:role])) {
+        _skip = 1;
+        return;
+    }
+    if ([tag isEqual:@"p"]) { _paragraph = YES; _hasText = NO; _lineKana = 0; }
+}
+- (void)parser:(NSXMLParser *)parser foundCharacters:(NSString *)text {
+    if (!_paragraph || _skip) return;
+    NSCharacterSet *letters = NSCharacterSet.letterCharacterSet;
+    for (NSUInteger i=0; i<text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (!_hasText && [letters characterIsMember:c]) _hasText = YES;
+        if ((c>=0x3041 && c<=0x3096) || (c>=0x30a1 && c<=0x30fa)) _lineKana++;
+    }
+}
+- (void)parser:(NSXMLParser *)parser didEndElement:(NSString *)element namespaceURI:(NSString *)uri
+ qualifiedName:(NSString *)qualified {
+    if (_skip) { _skip--; return; }
+    NSString *tag = [element componentsSeparatedByString:@":"].lastObject;
+    if ([tag isEqual:@"body"]) _body = NO;
+    if (![tag isEqual:@"p"] || !_paragraph) return;
+    _paragraph = NO;
+    if (!_hasText) return;
+    _lines++;
+    _kana += _lineKana;
+    if (_lineKana) _japaneseLines++;
+}
+- (NSString *)language {
+    NSString *base = [_hint.lowercaseString componentsSeparatedByString:@"-"].firstObject;
+    if ((!base.length || [base isEqual:@"en"] || [base isEqual:@"und"]) &&
+        _japaneseLines >= 3 && _japaneseLines * 2 > _lines && _kana >= 8) return @"ja";
+    return base;
+}
+@end
+
+NSString *CRLyricLanguage(NSString *ttml) {
+    if (!ttml.length || ttml.length > 1000000) return nil;
+    CRLyricReader *reader = [CRLyricReader new];
+    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:[ttml dataUsingEncoding:NSUTF8StringEncoding]];
+    parser.shouldResolveExternalEntities = NO;
+    parser.delegate = reader;
+    return [parser parse] ? reader.language : nil;
+}
+
 static NSString *Language(NSDictionary *record) {
     NSString *hint = record[@"lang"];
-    if (hint.length && ![hint isEqual:@"zh"])
-        return [@[@"en",@"ja",@"yue",@"ko"] containsObject:hint] ? hint : @"other";
     NSDictionary *jp = record[@"jp"], *us = record[@"us"], *hk = record[@"hk"];
     NSString *genre = [NSString stringWithFormat:@"%@ %@ %@", jp[@"genre"],us[@"genre"],hk[@"genre"]].lowercaseString;
+    // Old caches only retained xml:lang. Require both a Japanese title
+    // containing hiragana and a matching genre before overriding that tag.
+    BOOL japaneseGenre = Has(genre, @"j-pop|j-rock|anime|アニメ|歌謡曲|日本流行|演歌");
+    if ([hint isEqual:@"en"] && japaneseGenre && Has(String(jp[@"song"]), @"[ぁ-ゖ]")) return @"ja";
+    if (hint.length && ![hint isEqual:@"zh"])
+        return [@[@"en",@"ja",@"yue",@"ko"] containsObject:hint] ? hint : @"other";
     if (Has(genre, @"cantopop|香港流行|広東|粵語|粤语|廣東歌")) return @"yue";
     if (hint || Has(genre, @"mandopop|マンド|国语|國語|華語|华语|chinese")) return @"zh";
     if (Has(genre, @"k-pop|韓国|韓語|韩国")) return @"ko";
-    if (Has(genre, @"j-pop|j-rock|anime|アニメ|歌謡曲|日本流行|演歌")) return @"ja";
+    if (japaneseGenre) return @"ja";
     NSDictionary *base = jp[@"kind"] ? jp : (us[@"kind"] ? us : hk);
     NSString *title = String(base[@"song"]).length ? base[@"song"] : String(base[@"album"]);
     NSString *artist = String(base[@"artist"]);
