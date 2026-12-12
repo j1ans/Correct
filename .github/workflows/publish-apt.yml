@@ -44,7 +44,7 @@ jobs:
       - name: Test catalog matching, source order, local search and cache reuse
         run: |
           xcrun clang -fobjc-arc -fblocks -Wall -Werror -framework Foundation \
-            CRCatalog.m Tests/CorrectTests.m -o "$RUNNER_TEMP/correct-tests"
+            CRCatalog.m CRNames.m Tests/CorrectTests.m -o "$RUNNER_TEMP/correct-tests"
           "$RUNNER_TEMP/correct-tests"
           xcrun swiftc -O CRHeader.swift Tests/HeaderTests.swift -o "$RUNNER_TEMP/header-tests"
           "$RUNNER_TEMP/header-tests"

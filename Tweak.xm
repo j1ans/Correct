@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <notify.h>
+#import <substrate.h>
 #import "CRCatalog.h"
 #import "CRSearch.h"
 #if CR_ROOTLESS
@@ -19,15 +20,15 @@ static BOOL waiting, needsPublication, preparing;
 static NSUInteger preferenceGeneration;
 static NSDictionary *published, *searchAliases;
 static NSSet *libraryTerms;
-static NSDictionary *headerNames;
+static CRNames *displayNames;
+static CRNames *Labels(void) {
+    @synchronized (identifiers) { return displayNames; }
+}
 extern "C" void CRInstallHeader(void);
 extern "C" void CRRefreshHeaders(void);
 extern "C" NSString *CRHeaderName(NSString *raw) {
     if (!raw.length) return nil;
-    @synchronized (identifiers) {
-        NSString *result = headerNames[raw];
-        return result.length ? result : nil;
-    }
+    return [Labels() header:raw];
 }
 static NSDictionary *searchIndex;
 static BOOL searchEnabled;
@@ -35,25 +36,14 @@ static NSMutableDictionary *loading;
 static char preloadedKey;
 static void Refresh(void);
 
-static BOOL Scrolling(void) {
-    for (UIView *view in visible.allObjects) {
-        if (!view.window) continue;
-        for (UIView *v = view.superview; v; v = v.superview) {
-            if (![v isKindOfClass:UIScrollView.class]) continue;
-            UIScrollView *scroll = (UIScrollView *)v;
-            if (scroll.dragging || scroll.decelerating || scroll.tracking) return YES;
-        }
-    }
-    return NO;
-}
+static void RefreshViews(void);
 
 static void Publish(void) {
     if (preparing || !needsPublication || !catalog.ready) return;
-    if (Scrolling()) { Refresh(); return; }
     needsPublication = NO;
     preparing = YES;
     NSUInteger generation = preferenceGeneration;
-    [catalog buildDisplayWithCompletion:^(NSDictionary *names, NSDictionary *headers,
+    [catalog buildDisplayWithCompletion:^(NSDictionary *names, CRNames *labels,
                                           NSDictionary *aliases, NSSet *terms, NSDictionary *index) {
         preparing = NO;
         if (generation != preferenceGeneration) { Publish(); return; }
@@ -62,10 +52,11 @@ static void Publish(void) {
             searchAliases = aliases;
             libraryTerms = terms;
             searchIndex = index;
-            headerNames = headers;
+            displayNames = labels;
         }
         __atomic_store_n(&searchEnabled, ![catalog.preferences[@"enabled"] isEqual:@NO], __ATOMIC_RELAXED);
-        Refresh();
+        RefreshViews();
+        if (needsPublication) Refresh();
     }];
 }
 
@@ -79,6 +70,17 @@ static void Warm(NSString *identifier, NSString *kind) {
     if (loading.count >= 1500 && !loading[identifier]) [loading removeObjectForKey:loading.allKeys.firstObject];
     if (![catalog namesForID:identifier kind:kind]) loading[identifier] = kind;
     else [loading removeObjectForKey:identifier];
+}
+
+// A model may be consumed by a queue, header or search result without
+// ever creating a SongCell. Coalesce reads before crossing the main queue.
+static void Request(NSString *key, NSString *kind) {
+    if (!key.length || !kind.length || [used objectForKey:key]) return;
+    [used setObject:kind forKey:key];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (Current(key)) [catalog recordUse:key];
+        else Warm(key,kind);
+    });
 }
 
 static void ContinueLoading(void) {
@@ -161,7 +163,7 @@ static NSString *Resolve(NSString *kind, NSString *name, NSString *artist, NSStr
         NSString *identifier = [identifiers objectForKey:key];
         if (identifier.length) return identifier;
     }
-    return nil;
+    return [Labels() identifierFor:name field:kind];
 }
 
 // A stable read-only snapshot covers the common model accessors used by
@@ -170,15 +172,11 @@ static NSString *Display(id model, NSString *kind, NSString *value) {
     if (!value.length || !identifiers) return value;
     Remember(model,kind,value);
     NSString *key = CatalogID(model);
-    if (!key) return value;
-    NSString *corrected = Current(key)[kind];
+    if (!key) return [Labels() text:value field:kind candidate:nil] ?: value;
+    Request(key,kind);
     if (![originals objectForKey:key]) [originals setObject:value forKey:key];
-    if (corrected.length && ![used objectForKey:key]) {
-        [used setObject:@YES forKey:key];
-        dispatch_async(dispatch_get_main_queue(), ^{ [catalog recordUse:key]; });
-    }
+    NSString *corrected = [Labels() text:value field:kind candidate:Current(key)[kind]];
     if (!corrected.length || [corrected isEqual:value]) return value;
-    if ([kind isEqual:@"artist"] && [value containsString:@" & "] && ![corrected containsString:@" & "]) return value;
     IndexName(kind,corrected,nil,nil,key);
     return corrected;
 }
@@ -322,28 +320,49 @@ static CRSections *PlaylistResults(id response, CRSections *native) {
 
 // Store pages are built from MPStoreItemMetadata before MPModelSong and
 // MPModelArtist exist. Resolve those names by catalog ID at the same boundary.
-static NSString *StoreName(id model, NSString *original, BOOL artist) {
+static NSString *StoreID(id obj, NSString *property) {
+    id value = Property(obj,property);
+    return [value isKindOfClass:NSNumber.class] ? [value stringValue] : String(value);
+}
+
+static NSString *StoreName(id model, NSString *original, NSString *field) {
     if (!original.length) return original;
-    id value = Property(model,artist ? @"artistStoreID" : @"storeID");
-    NSString *key = [value isKindOfClass:NSNumber.class] ? [value stringValue] : String(value);
-    if (!key.length) return original;
-    NSDictionary *names = Current(key);
-    if (!names && ![used objectForKey:key]) {
-        NSString *kind = artist ? @"artist" : String(Property(model,@"itemKind")).lowercaseString;
-        if ([@[@"artist",@"song",@"album"] containsObject:kind]) {
-            [used setObject:@YES forKey:key];
-            dispatch_async(dispatch_get_main_queue(), ^{ Warm(key,kind); });
-        }
+    NSString *identifier = StoreID(model,@"storeID");
+    NSDictionary *item = Current(identifier);
+    NSString *kind = item[@"kind"] ?: String(Property(model,@"itemKind")).lowercaseString;
+    if ([@[@"artist",@"song",@"album"] containsObject:kind]) Request(identifier,kind);
+    if (!field) field = kind;
+    if (![@[@"artist",@"song",@"album"] containsObject:field]) return original;
+    // The artist ID alone identifies only the lead performer. Prefer
+    // the song's credit, which also contains guests and collaborators.
+    NSString *key = identifier;
+    if (![kind isEqual:field]) {
+        if ([field isEqual:@"artist"]) key = StoreID(model,@"artistStoreID");
+        if ([field isEqual:@"album"]) key = StoreID(model,@"collectionStoreID");
     }
-    NSString *field = artist ? @"artist" : names[@"kind"];
-    NSString *replacement = field ? names[field] : nil;
-    if (artist && [original containsString:@" & "] && ![replacement containsString:@" & "]) return original;
-    return replacement.length ? replacement : original;
+    if (key.length && ![key isEqual:identifier] && !item[field]) Request(key,field);
+    NSString *target = item[field] ?: Current(key)[field];
+    NSString *result = [Labels() text:original field:field candidate:target] ?: original;
+    if (key.length && ([kind isEqual:field] || !CRHasCollaboration(original))) {
+        if (![originals objectForKey:key]) [originals setObject:original forKey:key];
+        IndexName(field,original,nil,nil,key);
+        if (![result isEqual:original]) IndexName(field,result,nil,nil,key);
+    }
+    return result;
 }
 
 %hook MPStoreItemMetadata
-- (NSString *)name { return StoreName(self,%orig,NO); }
-- (NSString *)artistName { return StoreName(self,%orig,YES); }
+- (NSString *)name { return StoreName(self,%orig,nil); }
+- (NSString *)artistName { return StoreName(self,%orig,@"artist"); }
+- (NSString *)collectionName { return StoreName(self,%orig,@"album"); }
+%end
+
+%group CRBacked
+%hook CRBackedMetadata
+- (NSString *)name { return StoreName(self,%orig,nil); }
+- (NSString *)artistName { return StoreName(self,%orig,@"artist"); }
+- (NSString *)collectionName { return StoreName(self,%orig,@"album"); }
+%end
 %end
 
 %hook MPModelSong
@@ -392,99 +411,126 @@ static NSString *StoreName(id model, NSString *original, BOOL artist) {
 @property (nonatomic, copy) NSDictionary *original;
 @property (nonatomic, copy) NSDictionary *last;
 @property (nonatomic) BOOL updating;
+@property (nonatomic) NSUInteger revision;
 @end
 @implementation CRRow
 @end
 
+static NSUInteger revision;
+
 static NSDictionary *Values(UIView *cell, NSString *kind) {
     if ([cell isKindOfClass:UIButton.class]) return @{kind:String([(UIButton *)cell currentTitle])};
     if ([cell isKindOfClass:UILabel.class]) return @{kind:String([(UILabel *)cell text])};
-    NSString *title = String(Property(cell,@"title"));
-    NSString *artist = String(Property(cell,@"artistName"));
-    if ([kind isEqual:@"artist"]) return @{@"artist":artist.length ? artist : title};
-    if ([kind isEqual:@"album"]) return @{@"album":title,@"artist":artist};
-    return @{@"song":title,@"artist":artist,@"album":String(Property(cell,@"albumTitle"))};
+    NSMutableDictionary *values = [@{kind:String(Property(cell,@"title"))} mutableCopy];
+    if ([cell respondsToSelector:NSSelectorFromString(@"artistName")])
+        values[@"artist"] = String(Property(cell,@"artistName"));
+    else if ([cell respondsToSelector:NSSelectorFromString(@"subtitle")])
+        values[@"subtitle"] = String(Property(cell,@"subtitle"));
+    if ([cell respondsToSelector:NSSelectorFromString(@"albumTitle")])
+        values[@"album"] = String(Property(cell,@"albumTitle"));
+    return values;
+}
+
+static void WriteValue(UIView *cell, NSString *field, NSString *text) {
+    if ([cell isKindOfClass:UIButton.class]) {
+        UIButton *button = (UIButton *)cell;
+        NSAttributedString *old = [button attributedTitleForState:UIControlStateNormal];
+        if (old.length) {
+            NSMutableAttributedString *title = [old mutableCopy];
+            [title replaceCharactersInRange:NSMakeRange(0,title.length) withString:text];
+            [button setAttributedTitle:title forState:UIControlStateNormal];
+        } else [button setTitle:text forState:UIControlStateNormal];
+        return;
+    }
+    if ([cell isKindOfClass:UILabel.class]) {
+        UILabel *label = (UILabel *)cell;
+        if (label.attributedText.length) {
+            NSMutableAttributedString *title = [label.attributedText mutableCopy];
+            [title replaceCharactersInRange:NSMakeRange(0,title.length) withString:text];
+            label.attributedText = title;
+        } else label.text = text;
+        return;
+    }
+    SEL setter = NSSelectorFromString(field);
+    if ([cell respondsToSelector:setter]) ((void (*)(id, SEL, id))objc_msgSend)(cell,setter,text);
 }
 
 static void Apply(UIView *cell) {
     CRRow *row = objc_getAssociatedObject(cell, &rowKey);
     if (!row || row.updating || !cell.window || cell.hidden) return;
     if (!CGRectIntersectsRect([cell convertRect:cell.bounds toView:cell.window],cell.window.bounds)) return;
-    NSDictionary *current = Values(cell,row.kind);
-    NSMutableDictionary *raw = [current mutableCopy];
-    for (NSString *k in current) {
-        if ([row.last[k] isEqual:current[k]] && row.original[k]) raw[k] = row.original[k];
-    }
     NSString *kind = row.kind;
+    NSDictionary *current = Values(cell,kind);
+    if (row.revision == revision && [row.last isEqual:current]) return;
+    NSMutableDictionary *raw = [current mutableCopy];
+    BOOL sameItem = [row.last[kind] isEqual:current[kind]];
+    if (sameItem) {
+        for (NSString *k in current)
+            if ([row.last[k] isEqual:current[k]] && row.original[k]) raw[k] = row.original[k];
+    }
+    CRNames *labels = Labels();
     NSString *key = Resolve(kind,raw[kind],raw[@"artist"] ?: @"",raw[@"album"] ?: @"");
-    if (!key) return;
-    if (!row.last || ![row.last[kind] isEqual:current[kind]]) Warm(key,kind);
+    if (key) Request(key,kind);
     NSDictionary *mapped = Current(key);
-    NSString *original = [originals objectForKey:key];
-    if (original.length && [mapped[kind] isEqual:raw[kind]]) raw[kind] = original;
-    row.original = raw;
     NSMutableDictionary *next = [raw mutableCopy];
-    for (NSString *k in current) {
-        if (![raw[k] length] || ![mapped[k] length]) continue;
-        // Artist-page cells also use this field for an album and release year.
-        if ([k isEqual:@"artist"] && [raw[k] containsString:@" · "]) {
-            NSRange split = [raw[k] rangeOfString:@" · " options:NSBackwardsSearch];
-            NSString *credit = [raw[k] substringToIndex:split.location];
-            NSString *name = CRHeaderName(credit);
-            if ([credit containsString:@" & "] && [mapped[k] containsString:@" & "]) name = mapped[k];
-            if (name.length) next[k] = [name stringByAppendingString:[raw[k] substringFromIndex:split.location]];
+    for (NSString *field in current) {
+        NSString *input = raw[field];
+        if (!input.length) continue;
+        if ([field isEqual:@"header"] || [field isEqual:@"subtitle"] || [input containsString:@" · "]) {
+            next[field] = [labels header:input] ?: input;
             continue;
         }
-        // Retain joint credits when the catalog supplies only a single artist.
-        if ([k isEqual:@"artist"] && [raw[k] containsString:@" & "] && ![mapped[k] containsString:@" & "]) continue;
-        next[k] = mapped[k];
+        // If the model already supplied the preferred spelling, retain its
+        // original too. Switching a field off can then restore the same row.
+        NSString *identity = [field isEqual:kind] ? key : Resolve(field,input,@"",@"");
+        NSString *source = identity ? [originals objectForKey:identity] : nil;
+        NSString *candidate = mapped[field] ?: Current(identity)[field];
+        if (source.length && [candidate isEqual:input] &&
+            (![field isEqual:@"artist"] || CRHasCollaboration(input) == CRHasCollaboration(source))) {
+            raw[field] = source;
+            input = source;
+        }
+        next[field] = [labels text:input field:field candidate:candidate] ?: input;
     }
+    row.original = raw;
     row.last = next;
+    row.revision = revision;
     if ([current isEqual:next]) return;
     row.updating = YES;
-    for (NSString *k in next) {
-        if ([current[k] isEqual:next[k]]) continue;
-        if ([cell isKindOfClass:UIButton.class]) {
-            UIButton *button = (UIButton *)cell;
-            NSAttributedString *old = [button attributedTitleForState:UIControlStateNormal];
-            if (old.length) {
-                NSAttributedString *title = [[NSAttributedString alloc] initWithString:next[k]
-                    attributes:[old attributesAtIndex:0 effectiveRange:NULL]];
-                [button setAttributedTitle:title forState:UIControlStateNormal];
-            } else [button setTitle:next[k] forState:UIControlStateNormal];
-            continue;
-        }
-        if ([cell isKindOfClass:UILabel.class]) {
-            [(UILabel *)cell setText:next[k]];
-            continue;
-        }
+    for (NSString *field in next) {
+        if ([current[field] isEqual:next[field]]) continue;
         NSString *setter = @"setTitle:";
-        if ([k isEqual:@"artist"] && [cell respondsToSelector:NSSelectorFromString(@"setArtistName:")])
-            setter = @"setArtistName:";
-        if ([k isEqual:@"album"] && [kind isEqual:@"song"]) setter = @"setAlbumTitle:";
-        SEL sel = NSSelectorFromString(setter);
-        if ([cell respondsToSelector:sel]) ((void (*)(id, SEL, id))objc_msgSend)(cell,sel,next[k]);
+        if ([field isEqual:@"artist"]) setter = @"setArtistName:";
+        if ([field isEqual:@"subtitle"]) setter = @"setSubtitle:";
+        if ([field isEqual:@"album"] && [kind isEqual:@"song"]) setter = @"setAlbumTitle:";
+        WriteValue(cell,setter,next[field]);
     }
     [cell setNeedsLayout];
     row.updating = NO;
 }
 
+static void RefreshViews(void) {
+    revision++;
+    [UIView performWithoutAnimation:^{
+        CRRefreshHeaders();
+        for (UIView *v in visible.allObjects) Apply(v);
+    }];
+}
+
 static void Refresh(void) {
     if (waiting) return;
     waiting = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         waiting = NO;
-        if (Scrolling()) { Refresh(); return; }
-        Publish();
-        CRRefreshHeaders();
-        for (UIView *v in visible.allObjects) Apply(v);
+        if (needsPublication) Publish();
+        else if (!preparing) RefreshViews();
     });
 }
 
 static void Track(UIView *cell, NSString *kind) {
     if (!cell.window || !catalog) return;
     CRRow *row = objc_getAssociatedObject(cell, &rowKey);
-    if (!row) {
+    if (!row || ![row.kind isEqual:kind]) {
         row = [CRRow new];
         row.kind = kind;
         objc_setAssociatedObject(cell, &rowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -492,64 +538,92 @@ static void Track(UIView *cell, NSString *kind) {
     }
     if (!row.updating) Apply(cell);
 }
+
 static void Forget(UIView *cell) {
     [visible removeObject:cell];
     objc_setAssociatedObject(cell, &rowKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
 
-%group CRSongs
-%hook CRSongCell
-- (void)layoutSubviews { Track((UIView *)self,@"song"); %orig; }
-- (void)didMoveToWindow { %orig; Track((UIView *)self,@"song"); }
-- (void)prepareForReuse { Forget((UIView *)self); %orig; }
-%end
-%end
-
-%group CRAlbums
-%hook CRAlbumCell
-- (void)layoutSubviews { Track((UIView *)self,@"album"); %orig; }
-- (void)didMoveToWindow { %orig; Track((UIView *)self,@"album"); }
-- (void)prepareForReuse { Forget((UIView *)self); %orig; }
-%end
-%end
-
-static void TrackArtistLabels(UIView *view) {
-    if ([view isKindOfClass:UILabel.class]) Track(view,@"artist");
-    else for (UIView *child in view.subviews) TrackArtistLabels(child);
+static void TrackLabels(UIView *view, NSString *kind) {
+    if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UIButton.class]) Track(view,kind);
+    else for (UIView *child in view.subviews) TrackLabels(child,kind);
 }
 
-%group CRArtists
-%hook CRArtistCell
-- (void)layoutSubviews { %orig; TrackArtistLabels((UIView *)self); }
+// Only observe Music's metadata surfaces. Lyrics, editable fields, search
+// queries, playlist names and arbitrary app text are not rewritten.
+static void ObserveView(NSString *name, NSString *kind, BOOL children) {
+    Class cls = NSClassFromString(name);
+    if (!cls || ![cls isSubclassOfClass:UIView.class]) return;
+    if (!children && (![cls instancesRespondToSelector:@selector(title)] ||
+                      ![cls instancesRespondToSelector:@selector(setTitle:)])) return;
+    __block IMP layout = NULL;
+    IMP replace = imp_implementationWithBlock(^(UIView *view){
+        if (!children) Track(view,kind);
+        ((void (*)(id,SEL))layout)(view,@selector(layoutSubviews));
+        if (children) TrackLabels(view,kind);
+    });
+    MSHookMessageEx(cls,@selector(layoutSubviews),replace,&layout);
+    if (!children && [cls instancesRespondToSelector:@selector(prepareForReuse)]) {
+        __block IMP reuse = NULL;
+        IMP reset = imp_implementationWithBlock(^(UIView *view){
+            Forget(view);
+            ((void (*)(id,SEL))reuse)(view,@selector(prepareForReuse));
+        });
+        MSHookMessageEx(cls,@selector(prepareForReuse),reset,&reuse);
+    }
+}
+
+// Player text can change without a layout pass. Only react to labels and
+// buttons explicitly registered above or by a player controller.
+static void TextChanged(UIView *view) {
+    CRRow *row = objc_getAssociatedObject(view,&rowKey);
+    if (!row || row.updating || !NSThread.isMainThread) return;
+    Apply(view);
+}
+
+%hook UILabel
+- (void)setText:(NSString *)text { %orig; TextChanged((UIView *)self); }
+- (void)setAttributedText:(NSAttributedString *)text { %orig; TextChanged((UIView *)self); }
+%end
+%hook UIButton
+- (void)setTitle:(NSString *)title forState:(UIControlState)state {
+    %orig;
+    if (state == UIControlStateNormal) TextChanged((UIView *)self);
+}
+- (void)setAttributedTitle:(NSAttributedString *)title forState:(UIControlState)state {
+    %orig;
+    if (state == UIControlStateNormal) TextChanged((UIView *)self);
+}
+%end
+
+static void TrackPlayer(id controller, BOOL compact) {
+    id title = Property(controller,compact ? @"nowPlayingItemTitleLabel" : @"titleLabel");
+    id credit = Property(controller,compact ? @"nowPlayingItemSecondaryLabel" : @"subtitleButton");
+    if ([title isKindOfClass:UILabel.class]) Track(title,@"song");
+    if ([credit isKindOfClass:UIButton.class] || [credit isKindOfClass:UILabel.class]) Track(credit,@"artist");
+}
+
+%group CRPreview
+%hook CRPreviewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIView *preview = [(UIViewController *)self viewIfLoaded];
+    if (preview.window) TrackLabels(preview,@"header");
+}
 %end
 %end
 
 %group CRPlayer
 %hook CRPlayingControls
-- (void)viewDidLayoutSubviews {
-    %orig;
-    id title = Property(self,@"titleLabel");
-    id artist = Property(self,@"subtitleButton");
-    if ([title isKindOfClass:UILabel.class]) Track(title,@"song");
-    if ([artist isKindOfClass:UIButton.class]) Track(artist,@"artist");
-}
+- (void)viewDidLayoutSubviews { %orig; TrackPlayer(self,NO); }
+- (void)viewDidAppear:(BOOL)animated { %orig; TrackPlayer(self,NO); }
 %end
-%end
-
-%hook UIViewController
-- (void)viewWillAppear:(BOOL)animated {
-    if (needsPublication && [NSStringFromClass(self.class) containsString:@"MusicApplication"]) Publish();
-    %orig;
-}
 %end
 
 %group CRMini
 %hook CRMiniPlayer
-- (void)viewDidLayoutSubviews {
-    %orig;
-    id label = Property(self,@"nowPlayingItemTitleLabel");
-    if ([label isKindOfClass:UILabel.class]) Track(label,@"song");
-}
+- (void)viewDidLayoutSubviews { %orig; TrackPlayer(self,YES); }
+- (void)viewDidAppear:(BOOL)animated { %orig; TrackPlayer(self,YES); }
 %end
 %end
 
@@ -590,20 +664,34 @@ static NSString *LibraryTerm(NSString *text) {
         catalog.didChange = ^{ ContinueLoading(); };
         %init;
         CRInstallHeader();
-        Class song = NSClassFromString(@"MusicApplication.SongCell");
-        Class album = NSClassFromString(@"MusicApplication.AlbumCell");
-        Class artist = NSClassFromString(@"_TtCC16MusicApplication24ArtistListViewController4Cell");
-        Class player = NSClassFromString(@"MusicApplication.NowPlayingControlsViewController");
+        Class backed = NSClassFromString(@"MusicCore.ModelObjectBackedStoreItemMetadata");
+        if (backed) { %init(CRBacked, CRBackedMetadata = backed); }
+        Class preview = NSClassFromString(@"MusicApplication.ContextualPreviewViewController");
+        if (preview) { %init(CRPreview, CRPreviewController = preview); }
+        Class player = NSClassFromString(@"MusicNowPlayingControlsViewController") ?:
+                       NSClassFromString(@"MusicApplication.NowPlayingControlsViewController");
         if (player) { %init(CRPlayer, CRPlayingControls = player); }
         Class mini = NSClassFromString(@"MusicApplication.MiniPlayerViewController");
-        if (song) { %init(CRSongs, CRSongCell = song); }
-        if (album) { %init(CRAlbums, CRAlbumCell = album); }
-        if (artist) { %init(CRArtists, CRArtistCell = artist); }
         if (mini) { %init(CRMini, CRMiniPlayer = mini); }
+        for (NSString *name in @[@"SongCell",@"FeaturedSongCell"])
+            ObserveView([@"MusicApplication." stringByAppendingString:name],@"song",NO);
+        for (NSString *name in @[@"AlbumCell",@"CustomRoomAlbumCell"])
+            ObserveView([@"MusicApplication." stringByAppendingString:name],@"album",NO);
+        for (NSString *name in @[@"SearchResultCell",@"PageHeaderContentView",@"TitleSectionHeaderView",
+                                 @"FlowcaseCell",@"FeaturedShowcaseCell",@"MusicVideoHorizontalCell",
+                                 @"MusicVideoVerticalCell",@"FeaturedMusicVideoVerticalCell",
+                                 @"RankedMusicVideoVerticalCell",@"CustomRoomMusicVideoCell"])
+            ObserveView([@"MusicApplication." stringByAppendingString:name],@"header",NO);
+        for (NSString *name in @[@"NowPlayingQueueHeaderView",@"NowPlayingAutoPlayHeaderView",
+                                 @"NowPlayingHistoryHeaderView",@"SearchHintCell"])
+            ObserveView([@"MusicApplication." stringByAppendingString:name],@"header",YES);
+        ObserveView(@"_TtCC16MusicApplication24ArtistListViewController4Cell",@"artist",YES);
+        ObserveView(@"_TtCVE16MusicApplicationCSo13MPModelArtist17ListConfiguration4View",@"artist",YES);
         int token;
         notify_register_dispatch("cn.xpwn.correct.changed", &token, dispatch_get_main_queue(), ^(int unused) {
             CFPreferencesAppSynchronize((__bridge CFStringRef)domain);
             preferenceGeneration++;
+            [used removeAllObjects];
             catalog.preferences = Preferences();
             needsPublication = YES;
             Publish();

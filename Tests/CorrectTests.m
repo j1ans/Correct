@@ -50,6 +50,73 @@ static void TestLyricLanguage(void) {
     NSCAssert([[store displaySnapshot][@"11"][@"song"] isEqual:@"Soraha Takaku Kazeha Utau"],@"respect source order");
 }
 
+static void TestCollaboration(void) {
+    NSDictionary *records = @{
+        @"1":@{@"jp":@{@"kind":@"song", @"song":@"テスト (feat. ミーゴス)",@"artist":@"ケイティ・ペリー"}},
+        @"2":@{@"jp":@{@"kind":@"artist",@"artist":@"ケイティ・ペリー"}},
+        @"3":@{@"jp":@{@"kind":@"song",@"song":@"Lies (feat. Lana Del Rey)",@"artist":@"Zach Bryan & ラナ・デル・レイ"}},
+        @"4":@{@"jp":@{@"kind":@"album",@"album":@"テスト盤"}},
+        @"5":@{@"jp":@{@"kind":@"song",@"song":@"同じ"}},
+        @"6":@{@"jp":@{@"kind":@"song",@"song":@"同じ"}},
+    };
+    NSDictionary *display = @{
+        @"1":@{@"song":@"Test (feat. Migos)",@"artist":@"Katy Perry"},
+        @"2":@{@"artist":@"Katy Perry"},
+        @"3":@{@"song":@"Lies (feat. Lana Del Rey)",@"artist":@"Zach Bryan & Lana Del Rey"},
+        @"4":@{@"album":@"Test Edition"},
+        @"5":@{@"song":@"Same"},@"6":@{@"song":@"Different"}
+    };
+    CRNames *names = [[CRNames alloc] initWithRecords:records display:display preferences:@{}];
+    NSCAssert([[names header:@"テスト (feat. ミーゴス)"] isEqual:@"Test (feat. Migos)"],@"song header");
+    NSCAssert([[names header:@"ケイティ・ペリー feat. ミーゴス"] isEqual:@"Katy Perry feat. Migos"],@"credit from a title");
+    NSCAssert([[names header:@"Zach Bryan & ラナ・デル・レイ · 2025"] isEqual:@"Zach Bryan & Lana Del Rey · 2025"],@"joint credit");
+    NSCAssert([[names header:@"ケイティ・ペリー · テスト盤"] isEqual:@"Katy Perry · Test Edition"],@"album line");
+    NSCAssert([[names text:@"ケイティ・ペリー & Unknown" field:@"artist" candidate:@"Katy Perry"] isEqual:@"Katy Perry & Unknown"],@"keep missing guest");
+    NSCAssert([[names text:@"Test [FT. ミーゴス] [Live]" field:@"song" candidate:nil] isEqual:@"Test [FT. Migos] [Live]"],@"ft and version");
+    NSCAssert([[names text:@"Test（featuring ミーゴス）" field:@"song" candidate:nil] isEqual:@"Test（featuring Migos）"],@"alternate brackets");
+    NSCAssert([[names text:@"Test (feat. ミーゴス & C&K)" field:@"song" candidate:@"Test (feat. Migos)"] isEqual:@"Test (feat. Migos & C&K)"],@"partial lineup");
+    NSCAssert([[names text:@"テスト (feat. ミーゴス)" field:@"song" candidate:@"Test"] isEqual:@"Test (feat. Migos)"],@"preserve omitted guest");
+    NSCAssert([[names header:@"同じ"] isEqual:@"同じ"] && ![names identifierFor:@"同じ" field:@"song"],@"ambiguous title");
+    NSCAssert([[names text:@"同じ" field:@"song" candidate:@"Different"] isEqual:@"Different"],@"recording ID wins");
+    NSCAssert([[names header:@"ケイティ・ペリー、ミーゴス & Nobody"] isEqual:@"Katy Perry、Migos & Nobody"],@"mixed separators");
+    NSCAssert([[names header:@"Artist ft. ミーゴス"] isEqual:@"Artist ft. Migos"],@"artist abbreviation");
+    NSCAssert([[names header:@"C&K"] isEqual:@"C&K"],@"band name");
+    CRNames *off = [[CRNames alloc] initWithRecords:records display:display preferences:@{@"enabled":@NO}];
+    NSCAssert([[off header:@"ケイティ・ペリー feat. ミーゴス"] isEqual:@"ケイティ・ペリー feat. ミーゴス"],@"disabled");
+    CRNames *noSong = [[CRNames alloc] initWithRecords:records display:display preferences:@{@"song":@NO}];
+    NSCAssert([[noSong text:@"テスト (feat. ミーゴス)" field:@"song" candidate:@"Test"] isEqual:@"テスト (feat. ミーゴス)"],@"song switch");
+    CRNames *noArtist = [[CRNames alloc] initWithRecords:records display:display preferences:@{@"artist":@NO}];
+    NSCAssert([[noArtist header:@"ケイティ・ペリー feat. ミーゴス"] isEqual:@"ケイティ・ペリー feat. ミーゴス"],@"artist switch");
+}
+
+static void TestRegionalGuest(void) {
+    // One recording can use a different ID and UTC hour in each country.
+    // A similarly named track released a day later must not count as a hit.
+    CRCatalog *store = [[CRCatalog alloc] initWithCacheURL:nil lookup:^(NSString *region, NSArray *ids, CRReply reply) {
+        if ([region isEqual:@"jp"]) {
+            NSMutableDictionary *local = [Song(45,212,@"Bon Appétit (feat. ミーゴス)",@"ケイティ・ペリー",@"ポップ") mutableCopy];
+            local[@"releaseDate"] = @"2017-04-28T12:00:00Z";
+            reply(@[local]);
+        } else if ([region isEqual:@"discography"]) {
+            NSMutableDictionary *us = [Song(46,212,@"Bon Appétit (feat. Migos)",@"Katy Perry",@"Pop") mutableCopy];
+            us[@"releaseDate"] = @"2017-04-28T07:00:00Z";
+            NSMutableDictionary *different = [us mutableCopy];
+            different[@"releaseDate"] = @"2017-04-29T07:00:00Z";
+            different[@"trackName"] = @"Wrong Song";
+            reply(@[different,us]);
+        } else reply(@[]);
+    }];
+    Until(^BOOL{
+        return [[store namesForID:@"45" kind:@"song"][@"song"] isEqual:@"Bon Appétit (feat. Migos)"];
+    });
+    NSUInteger count = store.requestCount;
+    store.preferences = @{@"en":@[@"us",@"hk",@"cn",@"original"]};
+    NSDictionary *display = [store displaySnapshot];
+    NSCAssert([display[@"45"][@"artist"] isEqual:@"Katy Perry"],@"use cached preferred edition");
+    NSCAssert([[[store displayNames] header:@"ケイティ・ペリー feat. ミーゴス"] isEqual:@"Katy Perry feat. Migos"],@"reuse credit");
+    NSCAssert(store.requestCount == count,@"alias lookup used network");
+}
+
 static void TestSearch(void) {
     NSSet *terms=[NSSet setWithObjects:@"鄧麗欣",@"電燈膽",@"台北",@"東京事変",nil];
     NSCAssert([CRLibraryTerm(@"邓",@{},terms) isEqual:@"鄧"],@"one character");
@@ -134,16 +201,16 @@ static void TestLiveUpdates(void) {
     __weak CRCatalog *weakStore = store;
     store.didChange = ^{
         CRCatalog *current = weakStore;
-        [current buildDisplayWithCompletion:^(NSDictionary *names, NSDictionary *headers, NSDictionary *aliases,
+        [current buildDisplayWithCompletion:^(NSDictionary *names, CRNames *headers, NSDictionary *aliases,
                                               NSSet *terms, NSDictionary *index) {
             NSCAssert(NSThread.isMainThread,@"visible names must be delivered on the main thread");
             NSCAssert([names[@"7"][@"song"] isEqual:@"ひかり"] &&
-                      [headers[@"歌手"] isEqual:@"歌手"] && [index[@"7"] containsString:@"歌手"],
+                      [[headers identifierFor:@"歌手" field:@"artist"] isEqual:@"207"] && [index[@"7"] containsString:@"歌手"],
                       @"live display, header and search must agree");
-            [current buildDisplayWithCompletion:^(NSDictionary *next, NSDictionary *updatedHeaders,
+            [current buildDisplayWithCompletion:^(NSDictionary *next, CRNames *updatedHeaders,
                                                    NSDictionary *otherAliases, NSSet *otherTerms, NSDictionary *otherIndex) {
                 NSCAssert([next[@"7"][@"song"] isEqual:@"ひかり"] && !next[@"7"][@"artist"] &&
-                          !updatedHeaders[@"歌手"],@"new preferences lost during background build");
+                          [[updatedHeaders text:@"歌手" field:@"artist" candidate:@"changed"] isEqual:@"歌手"],@"new preferences lost during background build");
                 applied = YES;
             }];
         }];
@@ -181,6 +248,8 @@ int main(void) {
         NSURL *folder=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
         NSURL *url=[folder URLByAppendingPathComponent:@"test.plist"];
         TestSearch();
+        TestCollaboration();
+        TestRegionalGuest();
         TestLyricLanguage();
         TestLiveUpdates();
         TestRequests(url);

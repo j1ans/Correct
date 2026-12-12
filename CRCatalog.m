@@ -124,12 +124,20 @@ static NSSet *AlbumWords(NSString *album) {
     return words;
 }
 
+// iTunes reports the same release at different UTC hours by storefront.
+static BOOL SameDay(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return NO;
+    if ([a isEqual:b]) return YES;
+    return a.length >= 10 && b.length >= 10 && [a characterAtIndex:4] == '-' &&
+        [a characterAtIndex:7] == '-' && [b hasPrefix:[a substringToIndex:10]];
+}
+
 static NSDictionary *Equivalent(NSDictionary *source, NSArray *tracks) {
     if (![source[@"ms"] longLongValue] || !source[@"date"] || !source[@"number"] || !source[@"disc"]) return nil;
     NSSet *words = AlbumWords(source[@"album"]);
     NSMutableDictionary *matches = [NSMutableDictionary new];
     for (NSDictionary *candidate in tracks) {
-        if (![candidate[@"artistID"] isEqual:source[@"artistID"]] || ![candidate[@"date"] isEqual:source[@"date"]] ||
+        if (![candidate[@"artistID"] isEqual:source[@"artistID"]] || !SameDay(candidate[@"date"],source[@"date"]) ||
             ![candidate[@"disc"] isEqual:source[@"disc"]] || ![candidate[@"number"] isEqual:source[@"number"]]) continue;
         long long delta = llabs([candidate[@"ms"] longLongValue] - [source[@"ms"] longLongValue]);
         if (delta > 350) continue;
@@ -364,7 +372,7 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
         for (NSString *kind in @[@"song",@"album",@"artist"]) {
             NSString *key = [kind isEqual:@"song"] ? song : ([kind isEqual:@"album"] ? album : artist);
             if (!key || ![String(row[kind]) length]) continue;
-            if ([kind isEqual:@"artist"] && [performer containsString:@" & "] && song) continue;
+            if ([kind isEqual:@"artist"] && CRHasCollaboration(performer) && song) continue;
             NSMutableDictionary *entry = [row mutableCopy];
             entry[@"kind"] = kind;
             [self put:entry forID:key region:country];
@@ -479,6 +487,13 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
             row = candidate;
             break;
         }
+        // A Japan-only song ID can be absent in the US. A confirmed match
+        // in the artist's cached US catalog outranks lower-priority regions.
+        if ([country isEqual:@"us"] && [lang isEqual:@"en"] && [kind isEqual:@"song"] &&
+            jp[@"artistID"] && Has(String(jp[@"song"]), @"[ァ-ヿ]")) {
+            row = Equivalent(jp,_records[jp[@"artistID"]][@"discography"][@"tracks"]);
+            if (row) { target = country; break; }
+        }
     }
     BOOL chinese = [@[@"zh",@"yue"] containsObject:lang] && target && [@[@"cn",@"tw",@"hk"] containsObject:target];
     if (!row && englishFallback && [lang isEqual:@"en"] && jp[@"kind"]) {
@@ -514,9 +529,9 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
     }
     // The same artist ID can appear in hundreds of recordings. Resolve
     // it once per storefront without discarding multi-artist credits.
-    if (row[@"artistID"] && names[@"artist"] && ![names[@"artist"] containsString:@" & "]) {
+    if (row[@"artistID"] && names[@"artist"] && !CRHasCollaboration(names[@"artist"])) {
         NSString *shared = _records[row[@"artistID"]][target][@"artist"];
-        if (shared.length && ![shared containsString:@" & "]) names[@"artist"] = chinese ? Chinese(shared,target) : shared;
+        if (shared.length && !CRHasCollaboration(shared)) names[@"artist"] = chinese ? Chinese(shared,target) : shared;
     }
     return names;
 }
@@ -542,22 +557,8 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
     _search[key] = CRFold([names.allObjects componentsJoinedByString:@"|"]);
 }
 
-- (NSDictionary *)headerNames {
-    NSMutableDictionary *names = [NSMutableDictionary new];
-    for (NSString *key in _snapshot) {
-        NSDictionary *record = _records[key];
-        NSString *field = record[@"jp"][@"kind"];
-        if (![field isEqual:@"artist"] && ![field isEqual:@"album"]) continue;
-        NSString *display = _snapshot[key][field];
-        if (!display.length) continue;
-        for (NSString *region in @[@"jp",@"us",@"cn",@"hk",@"tw",@"kr"]) {
-            NSString *raw = record[region][field];
-            if (!raw.length) continue;
-            NSString *other = names[raw];
-            names[raw] = !other || [other isEqual:display] ? display : @"";
-        }
-    }
-    return names;
+- (CRNames *)displayNames {
+    return [[CRNames alloc] initWithRecords:_records display:_snapshot preferences:_preferences];
 }
 
 - (NSSet *)originalNames {
@@ -596,7 +597,7 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
 
 // Snapshot dictionaries are replaced, never edited in place. Fold the search
 // index and resolve changed records off the UI thread. Callers serialize builds.
-- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *, NSDictionary *, NSDictionary *, NSSet *, NSDictionary *))completion {
+- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *, CRNames *, NSDictionary *, NSSet *, NSDictionary *))completion {
     CRCatalog *worker = [[CRCatalog alloc] initWithCacheURL:nil lookup:nil];
     worker->_records = [_records mutableCopy];
     worker->_preferences = _preferences;
@@ -606,14 +607,14 @@ static void AppleLookup(NSString *country, NSArray *ids, CRReply reply) {
     [_modified removeAllObjects];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *names = [worker displaySnapshot];
-        NSDictionary *headers = [worker headerNames];
+        CRNames *labels = [worker displayNames];
         NSDictionary *aliases = [worker searchAliases];
         NSSet *terms = [worker originalNames];
         NSDictionary *index = [worker searchIndex];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_snapshot = worker->_snapshot;
             self->_search = worker->_search;
-            completion(names,headers,aliases,terms,index);
+            completion(names,labels,aliases,terms,index);
         });
     });
 }

@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "CRNames.h"
 
 FOUNDATION_EXPORT NSString *CRLyricLanguage(NSString *ttml);
 
@@ -16,11 +17,11 @@ typedef void (^CRLookup)(NSString *region, NSArray<NSString *> *ids, CRReply rep
 - (void)recordUse:(NSString *)identifier;
 - (void)flush;
 - (NSDictionary *)displaySnapshot;
-- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *names, NSDictionary *headers,
+- (void)buildDisplayWithCompletion:(void (^)(NSDictionary *names, CRNames *labels,
     NSDictionary *aliases, NSSet *terms, NSDictionary *index))completion;
 - (NSDictionary *)searchAliases;
 - (NSSet *)originalNames;
 - (NSDictionary *)searchIndex;
-- (NSDictionary *)headerNames;
+- (CRNames *)displayNames;
 @property (nonatomic, readonly) BOOL ready;
 @end

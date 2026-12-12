@@ -30,7 +30,9 @@ Correct 只改变音乐 App 中的显示和本地搜索，不会修改 Apple ID 
 ## 歌单与搜索
 
 - 打开歌单时分批预载，按 Apple Music 目录编号去重。同一歌手、专辑的查询结果可跨歌曲复用。
-- 缓存命中时直接显示校正名称。首次加载时先显示原名，查到结果后在当前页面更新。滚动时等手势和惯性滚动停止再刷新。
+- 缓存命中时直接显示校正名称。首次加载时先显示原名，查到结果后原地更新。切歌和更改偏好后会重新核对可见名称，滚动列表不会阻止其他页面刷新。
+- 歌单、搜索结果、歌手和专辑页、播放队列、迷你播放器、完整播放器及长按预览共用同一套名称。遇到同名但无法区分的记录时保留原文。
+- 合作曲会分别核对主唱和嘉宾。例如《Bon Appétit (feat. ミーゴス)》可以显示为《Bon Appétit (feat. Migos)》。当目标地区只提供主唱名时，保留其余署名，按已有别名逐个更正。
 - 资料库搜索支持简繁转换和已缓存的完整别名。播放列表还会在当前列表的曲目里匹配地区名称。例如输入「邓」可以找到艺人名为「鄧麗欣」的歌。在线曲库搜索仍由 Apple Music 处理。
 - 每次复用都会更新本地记录的最后使用时间。连续 14 天没有使用的记录才会清理。某地区没有结果时会短暂缓存，网络错误会稍后重试。
 
@@ -46,7 +48,7 @@ Correct 利用 Music 已经读取的歌词语言、目录曲风和文字特征�
 
 ```sh
 xcrun clang -fobjc-arc -fblocks -Wall -Werror -framework Foundation \
-  CRCatalog.m Tests/CorrectTests.m -o /tmp/correct-tests
+  CRCatalog.m CRNames.m Tests/CorrectTests.m -o /tmp/correct-tests
 /tmp/correct-tests
 xcrun swiftc -O CRHeader.swift Tests/HeaderTests.swift -o /tmp/header-tests
 /tmp/header-tests

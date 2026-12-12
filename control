@@ -1,6 +1,6 @@
 Package: cn.xpwn.correct
 Name: Correct
-Version: 0.1.2
+Version: 0.1.3
 Architecture: iphoneos-arm
 Description: 按歌曲语言和个人地区偏好显示 Apple Music 歌名、艺人名和专辑名。
 Maintainer: Rick

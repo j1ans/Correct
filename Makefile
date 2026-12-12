@@ -5,7 +5,7 @@ INSTALL_TARGET_PROCESSES = Music Preferences
 
 include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = Correct
-Correct_FILES = Tweak.xm CRCatalog.m CRHeader.m CRHeader.swift
+Correct_FILES = Tweak.xm CRCatalog.m CRNames.m CRHeader.m CRHeader.swift
 Correct_CFLAGS = -fobjc-arc
 Correct_FRAMEWORKS = UIKit Foundation MediaPlayer
 ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
